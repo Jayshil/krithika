@@ -13,6 +13,7 @@ A Python toolkit for exoplanet time‑series analysis across CHEOPS, JWST, TESS,
 - **TESS** and **Kepler/K2** data access and photometry
 - **Spectroscopic light‑curve analysis** with channel binning and parallel fitting
 - **Interactive ND image viewer** for 2D/3D/4D datasets
+- **Interactive exoplanet population viewer** with the NASA Exoplanet Archive data and JWST targets
 - **Noise analysis** (Allan‑deviation style) and power spectra
 - **PLD/PCA** utilities for systematics analysis
 - **Brightness temperature** estimation from eclipse depths
@@ -42,6 +43,7 @@ pip install krithika
 ### Optional dependencies
 - `photutils` (aperture photometry)
 - `dace_query` (CHEOPS archive access)
+- `pandas`, `requests`, and `PyQt5` or another Qt package (exoplanet population viewer)
 
 ---
 
@@ -164,9 +166,27 @@ viewer = NDImageViewer(data=data, cmap="magma")
 viewer.show()
 ```
 
+### Exoplanet population viewer
+```python
+from krithika import ExoplanetViewer
+
+## Radius vs. orbital period of all known planets
+viewer = ExoplanetViewer()
+viewer.show()
+
+## Or, choose what is shown first (everything can be changed in the window)
+viewer = ExoplanetViewer(x="pl_bmasse", y="pl_rade", color="pl_eqt", size="sy_dist",
+                         filters=[("pl_rade", "between", (2, 4)), ("discoverymethod", "is", "Transit")], jwst=True)
+viewer.show()
+```
+
+The data is downloaded from the NASA Exoplanet Archive and TrExoLiSTS (JWST observations) when the viewer is used for the first time, and cached in `~/.krithika/exoplanets`. Use the "Update data" button to download the latest version. Note that many values in the archive table are not measured but calculated (e.g., from a mass-radius relationship): these are marked as "calculated" when hovering over a planet.
+
+Click on a planet to keep its information open, with links to its NASA Exoplanet Archive page and to the JWST programs. "Save table…" saves all properties of the filtered planets as a csv file.
+
 ### Plots for `juliet`-fitting
 
-Finally, using `julietPlots` class, we can plot light curve models, phase folded light curves, gp models, corner plots, and allan deviation proxy plots for `juliet`-fitted models.
+Finally, using `julietPlots` class, we can plot light curve and radial velocity models, phase folded light curves and radial velocities, gp models, corner plots, and allan deviation proxy plots for `juliet`-fitted models.
 ```python
 from krithika import julietPlots
 import os
@@ -192,6 +212,16 @@ fig, axs, _, _, _ = data.plot_fake_allan_deviation(instruments=['TESS31'], metho
 plt.show()
 
 data.plot_corner(planet_only=False, save=True)
+
+## If the fit has non-linear models, they have to be provided again (juliet does not save them in its output folder)
+data = julietPlots(input_folder=os.getcwd(), non_linear_functions=non_linear_functions, sampler='dynamic_dynesty')
+
+## Radial velocities: full model, phase-folded orbit of a planet, GP model, and an overview figure
+figs, axs1, axs2 = data.full_model_rv(unit='m/s')
+fig, ax1, ax2 = data.phase_folded_rv(planet='p1', unit='m/s')
+figs, axs = data.plot_gp_rv(unit='m/s')
+fig, axs = data.plot_rv(unit='m/s')
+plt.show()
 ```
 
 ### Inverting Cowan & Agol (2008) phase curve model
@@ -332,6 +362,10 @@ Plotting utilities for `juliet` results.
 - `plot_gp()` — visualize GP components  
 - `plot_fake_allan_deviation()` — Allan‑deviation proxy plots  
 - `plot_corner()` — posterior corner plots  
+- `full_model_rv()` — plot full radial velocity model with data  
+- `phase_folded_rv()` — plot phase‑folded radial velocities of a planet  
+- `plot_gp_rv()` — visualize GP components of radial velocities  
+- `plot_rv()` — overview: radial velocity time series and all phase‑folded orbits  
 
 ---
 
@@ -368,6 +402,13 @@ Spectroscopic light‑curve analysis and fitting.
 
 ### `NDImageViewer`
 Interactive viewer for 2D/3D/4D image cubes.
+
+- `show()` — display the viewer  
+
+---
+
+### `ExoplanetViewer`
+Interactive viewer for the population of all known exoplanets: any two parameters, color and size coding, filters, and JWST targets.
 
 - `show()` — display the viewer  
 

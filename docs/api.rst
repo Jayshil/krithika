@@ -45,6 +45,11 @@ The :code:`SelectLinDetrend` class can be used to perform linear detrending and 
 .. autoclass:: krithika.NDImageViewer
    :members:
 
+The :code:`ExoplanetViewer` class opens an interactive window to plot the population of all known exoplanets, using the data from the NASA Exoplanet Archive and the list of planets observed with JWST. It has the following methods:
+
+.. autoclass:: krithika.ExoplanetViewer
+   :members:
+
 Apart from these classes, there are several functions and classes that can be used for different purposes. They are listed below:
 
 .. autofunction:: krithika.utils.t14

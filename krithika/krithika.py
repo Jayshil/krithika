@@ -2,7 +2,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.cm as cm
 import matplotlib.gridspec as gd
-from astroquery.mast import Observations
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from astropy.io import fits
 from astropy.table import Table
@@ -12,26 +11,30 @@ from scipy.optimize import root, fsolve
 import matplotlib
 import multiprocessing
 import concurrent.futures
+from contextlib import contextmanager
 from pathlib import Path
 from glob import glob
 from tqdm import tqdm
 #from .plotstyles import *
 import pickle
-import juliet
 from .utils import *
+from ._lazy import LazyImport
 import warnings
 import os
 
-try:
-    from photutils.aperture import CircularAnnulus, CircularAperture, ApertureStats
-    from photutils.aperture import aperture_photometry as aphot
-except:
-    print('Warning: photutils is not installed! Will not be able to use photutils based photometry.')
-
-try:
-    from dace_query.cheops import Cheops
-except:
-    print('It looks like DACE API is not installed! Will not be able to download CHEOPS data products.')
+# The following packages are only needed for some of the classes, and they can be slow to import (or, not installed).
+# So, they are only imported when they are used for the first time.
+## For all classes that fit models or plot juliet results
+juliet = LazyImport('juliet')
+## For TESSData and KeplerData
+Observations = LazyImport('astroquery.mast', 'Observations')
+## For CHEOPSData
+Cheops = LazyImport('dace_query.cheops', 'Cheops')
+## For photutils based photometry in ApPhoto
+CircularAnnulus = LazyImport('photutils.aperture', 'CircularAnnulus')
+CircularAperture = LazyImport('photutils.aperture', 'CircularAperture')
+ApertureStats = LazyImport('photutils.aperture', 'ApertureStats')
+aphot = LazyImport('photutils.aperture', 'aperture_photometry')
 
 
 class CHEOPSData(object):
@@ -520,6 +523,12 @@ class julietPlots(object):
         The result of calling ``dataset.fit(...)``.
     N : int
         Number of posterior samples drawn when evaluating sampled models.
+    non_linear_functions : dict, optional
+        The ``non_linear_functions`` dictionary given to ``juliet.load`` for the
+        fit (if any). It is only needed together with ``input_folder``: juliet
+        does not save these functions in its output folder, so they have to be
+        provided again. When ``dataset`` and ``res`` are given, the functions
+        are taken from ``dataset``.
     **kwargs : dict, optional
         Any additional keywords provided to juliet.fit object.
 
@@ -539,18 +548,41 @@ class julietPlots(object):
     
     plot_corner(planet_only=False, save=True)
         Plot corner plots for fitted posterior samples, can use planet-only or all parameters.
+
+    full_model_rv(instruments=None, save=False, nrandom=50, quantile_models=True, ...)
+        Plot observed radial velocities with the full fitted model and residuals.
+
+    phase_folded_rv(planet='p1', instruments=None, ...)
+        Plot phase folded radial velocities of one planet, with everything else subtracted.
+
+    plot_rv(instruments=None, ...)
+        Overview figure: radial velocity time series and phase folded orbits of all planets.
+
+    plot_gp_rv(instruments=None, ...)
+        Plot GP components of the radial velocity models.
     
     """
-    def __init__(self, input_folder=None, dataset=None, res=None, N=1000, **kwargs):
+    def __init__(self, input_folder=None, dataset=None, res=None, N=1000, non_linear_functions=None, **kwargs):
         # First order of business: loading the juliet folder
         # We can optinally provide datasets and res directly
 
         if ( dataset is None ) and ( input_folder is not None ):
-            self.dataset = juliet.load(input_folder=input_folder)
+            if non_linear_functions is None:
+                self.dataset = juliet.load(input_folder=input_folder)
+            else:
+                self.dataset = juliet.load(input_folder=input_folder, non_linear_functions=non_linear_functions)
+                ## juliet switches off the non-linear models when the data are read from files, so we need to switch them on again
+                for ins in non_linear_functions.keys():
+                    if ins not in ( self.dataset.inames_lc or [] ):
+                        raise ValueError('non_linear_functions: ' + str(ins) + ' is not a light curve instrument of this fit.')
+                    self.dataset.nlm_lc_boolean[ins] = True
             self.res = self.dataset.fit(**kwargs)
         else:
             self.dataset = dataset
             self.res = res
+            ## The results are in the output folder of the fit (if there is any)
+            if input_folder is None:
+                input_folder = self.dataset.out_folder
 
         # Saving those kwargs
         self.fit_kwargs = kwargs
@@ -567,7 +599,13 @@ class julietPlots(object):
         # Sorting indices for all instruments (sometimes GP regressors are not time -- in that case, times 
         # are sorted according to GP regressors, which will mess-up the time array -- we need to sort it again)
         self.idx_time_sort = {}
-        for i in range(len(self.dataset.inames_lc)):
+        # Median non-linear models (computed when needed, see _non_linear_model)
+        self.nlm_all_ins = {}
+        # Same for posterior draws and models of radial velocities (see _rv_draws and _rv_model)
+        self.rv_draws, self.rv_models = None, {}
+
+        ## (inames_lc is None if there are only radial velocities in the fit)
+        for i in range(len(self.dataset.inames_lc or [])):
             # Evaluating the models
             ## This will return 5 elements: model samples, median model, upper_CI, lower_CI, and components
             self.models_all_ins[self.dataset.inames_lc[i]] =\
@@ -579,6 +617,50 @@ class julietPlots(object):
 
             # Sorting array
             self.idx_time_sort[self.dataset.inames_lc[i]] = np.argsort( self.dataset.times_lc[self.dataset.inames_lc[i]] )
+
+    def _has_linear_model(self, instrument):
+        # lm_lc_arguments is None when no linear regressors were given to juliet.load
+        return instrument in ( self.dataset.lm_lc_arguments or {} )
+
+    def _non_linear_model(self, instrument):
+        """Median non-linear model of a light curve, and whether it is multiplicative.
+
+        The full light curve model in juliet is
+            y = [ (T*F1 + F2) + LM ] * NLM + GP,   if NLM is multiplicative, or
+            y = [ (T*F1 + F2) + LM ] + NLM + GP,   otherwise.
+        Returns ``(None, False)`` if there is no non-linear model for this instrument."""
+        if not self.res.lc.nlm_boolean[instrument]:
+            return None, False
+
+        multiplicative = self.res.lc.multiplicative_non_linear_function[instrument]
+        if instrument not in self.nlm_all_ins.keys():
+            # juliet only keeps the non-linear model of the last posterior sample it evaluated, so
+            # we need to compute the models for random samples ourselves (in the same manner as juliet)
+            nlm = self.dataset.non_linear_functions[instrument]
+            post_samps = self.res.posteriors['posterior_samples']
+            pars = { i : self.dataset.priors[i]['hyperparameters'] for i in self.dataset.priors\
+                     if self.dataset.priors[i]['distribution'] == 'fixed' }
+
+            nos_samps = len(post_samps['unnamed'])
+            idx = np.random.choice( np.arange(nos_samps), size=min(self.nsamps, nos_samps), replace=False )
+            models = []
+            for rand in idx:
+                pars.update({ i : post_samps[i][rand] for i in post_samps.keys() })
+                models.append( np.copy( nlm['function'](nlm['regressor'], pars) ) )
+            self.nlm_all_ins[instrument] = np.median(models, axis=0)
+
+        return self.nlm_all_ins[instrument], multiplicative
+
+    @contextmanager
+    def _without_non_linear_model(self, instrument):
+        # evaluate_transit=True of juliet switches off the linear and GP models, but _not_ the non-linear
+        # model. So, we need to do that to compute planet-only models.
+        nlm_boolean = self.res.lc.nlm_boolean[instrument]
+        self.res.lc.nlm_boolean[instrument] = False
+        try:
+            yield
+        finally:
+            self.res.lc.nlm_boolean[instrument] = nlm_boolean
 
     def highres_planet_models_workaround(self, instrument, times_highres, GP_reg_highres, lin_reg_highres):
         """
@@ -613,8 +695,11 @@ class julietPlots(object):
 
         post_samps_new = res_highres.posteriors['posterior_samples'].copy()
         for i in post_samps_new.keys():
-            if ( i[0:5] == 'mflux' ) or ( i[0:9] == 'mdilution' ) or ( i[0:5] == 'theta' ) or ( i[0:2] == 'GP' ):
+            if ( i[0:5] == 'mflux' ) or ( i[0:5] == 'theta' ) or ( i[0:2] == 'GP' ):
                 post_samps_new[i] = np.zeros(len(post_samps_new[i]))
+            elif i[0:9] == 'mdilution':
+                ## No dilution means mdilution = 1 (with 0, the planet model would be flat)
+                post_samps_new[i] = np.ones(len(post_samps_new[i]))
 
         planet_only_models_highres = \
             res_highres.lc.evaluate(instrument, nsamples=self.nsamps, return_err=True, parameter_values=post_samps_new,\
@@ -764,7 +849,7 @@ class julietPlots(object):
             else:
                 gp_model = 0.
 
-            if instruments[i] in self.dataset.lm_lc_arguments.keys():
+            if self._has_linear_model(instruments[i]):
                 linear_model = self.models_all_ins[instruments[i]][-1]['lm']
             else:
                 linear_model = 0.
@@ -795,7 +880,14 @@ class julietPlots(object):
             sigw = np.nanmedian(self.res.posteriors['posterior_samples']['sigma_w_' + instruments[i]] * 1e-6)
 
             ## Here we create detrended data by subtracting GP (if any) and linear (if any) models from the raw data
-            self.detrended_data[instruments[i]] = ( self.dataset.data_lc[instruments[i]] - gp_model - linear_model - F2) / F1 
+            ## If there is a non-linear model, we need to remove it after the GP and before the linear model, because the
+            ## full model is y = [ (T*F1 + F2) + LM ] * NLM + GP (or, + NLM instead of * NLM for additive models)
+            data_wo_gp = self.dataset.data_lc[instruments[i]] - gp_model
+            non_linear_model, multiplicative = self._non_linear_model(instruments[i])
+            if non_linear_model is not None:
+                data_wo_gp = data_wo_gp / non_linear_model if multiplicative else data_wo_gp - non_linear_model
+
+            self.detrended_data[instruments[i]] = ( data_wo_gp - linear_model - F2) / F1 
             self.detrended_errs[instruments[i]] = np.sqrt( self.dataset.errors_lc[instruments[i]]**2 + sigw**2 )
 
             phases_instrument = juliet.utils.get_phases(self.dataset.times_lc[instruments[i]], P=per, t0=t0, phmin=phmin)
@@ -830,13 +922,16 @@ class julietPlots(object):
 
         # We also have to create a new posterior array since when we compute detrended model,
         # we only want uncertainties from planetary parameters to be propagated to the model uncertainties
-        # So, we will make posteriors of mflux, theta, and GP to zero, such that any uncertainties
+        # So, we will make posteriors of mflux, theta, and GP to zero (and mdilution to one), such that any uncertainties
         # in them would not propagate to model uncertainties.
 
         post_samps_new = self.res.posteriors['posterior_samples'].copy()
         for i in post_samps_new.keys():
-            if ( i[0:5] == 'mflux' ) or ( i[0:9] == 'mdilution' ) or ( i[0:5] == 'theta' ) or ( i[0:2] == 'GP' ):
+            if ( i[0:5] == 'mflux' ) or ( i[0:5] == 'theta' ) or ( i[0:2] == 'GP' ):
                 post_samps_new[i] = np.zeros(len(post_samps_new[i]))
+            elif i[0:9] == 'mdilution':
+                ## No dilution means mdilution = 1 (with 0, the planet model would be flat)
+                post_samps_new[i] = np.ones(len(post_samps_new[i]))
         
         if highres:
             ## First selecting the times
@@ -876,7 +971,7 @@ class julietPlots(object):
                     gp_reg_highres = None
 
                 ### High resolution linear regressors
-                if instruments[ins] in self.dataset.lm_lc_arguments.keys():
+                if self._has_linear_model(instruments[ins]):
                     #! Again, try/except because not all instruments might have a linear model
                     ## (Here, we don't need to sort according to time -- because the dummy_times should have now
                     ##  sorted according to GP regressors, if applicable)
@@ -892,10 +987,11 @@ class julietPlots(object):
 
                 try:
                     # This high-res time models will not work for occultations/phase curves, when light_travel_delay=True
-                    self.planet_only_models[instruments[ins]] = \
-                        self.res.lc.evaluate(instruments[ins], nsamples=self.nsamps, return_err=True, parameter_values=post_samps_new,\
-                                            return_components=True, return_samples=True, evaluate_transit=True,\
-                                            t=dummy_time_highres, GPregressors=gp_reg_highres, LMregressors=lin_reg_highres)
+                    with self._without_non_linear_model(instruments[ins]):
+                        self.planet_only_models[instruments[ins]] = \
+                            self.res.lc.evaluate(instruments[ins], nsamples=self.nsamps, return_err=True, parameter_values=post_samps_new,\
+                                                return_components=True, return_samples=True, evaluate_transit=True,\
+                                                t=dummy_time_highres, GPregressors=gp_reg_highres, LMregressors=lin_reg_highres)
                 except:
                     # In case when it doesn't work, I have invented a workaround
                     self.planet_only_models[instruments[ins]] = \
@@ -907,9 +1003,10 @@ class julietPlots(object):
         else:
             for ins in range(len(instruments)):
                 # This should be fairly trivial since we don't need to compute the models at higher time resolution
-                self.planet_only_models[instruments[ins]] = \
-                    self.res.lc.evaluate(instruments[ins], nsamples=self.nsamps, return_err=True, parameter_values=post_samps_new,\
-                                            return_components=True, return_samples=True, evaluate_transit=True)
+                with self._without_non_linear_model(instruments[ins]):
+                    self.planet_only_models[instruments[ins]] = \
+                        self.res.lc.evaluate(instruments[ins], nsamples=self.nsamps, return_err=True, parameter_values=post_samps_new,\
+                                                return_components=True, return_samples=True, evaluate_transit=True)
                 
                 ## Saving times and phases for model
                 self.times_model[instruments[ins]] = self.dataset.times_lc[instruments[ins]]
@@ -1522,6 +1619,448 @@ class julietPlots(object):
         else:
             return fig, ax1, ax2, ax3, ax4
 
+    
+    def _calculate_phase_curve_models(self, model, times, params):
+        # This helper function will calculate the phase curve model for the given model and parameters
+        if model == 'sinusoidal':
+            orbital_phase = ( ( ( times - params['t0'] ) / params['per'] ) % 1 )
+            center_phase = - np.pi / 2.
+
+            # Build model. First, the basis sine function:
+            sine_model = np.sin(2. * np.pi * (orbital_phase) + center_phase + params['phase_offset'] * (np.pi / 180.) )
+            # Scale to be 1 at secondary eclipse, 0 at transit:
+            sine_model = (sine_model + 1) * 0.5
+            # Amplify by phase-amplitude:
+            pc_model = (params['fp']) * sine_model
+        
+        elif model == 'CA8':
+            # Computing (sort of phase: I am following Zhang et al. 2024)
+            omega_t = 2 * np.pi * (times - params['t_secondary']) / params['per']
+
+            # 2nd order Phase curve model: Fp + C1*cos(wt) - C1 + D1*sin(wt) + C2*cos(2wt) - C2 + D2*sin(2wt)
+            pc_model = params['fp'] + ( params['C1'] * (np.cos( omega_t ) - 1.) ) + ( params['D1'] * np.sin( omega_t ) ) + ( params['C2'] * (np.cos( 2*omega_t ) - 1.) ) + ( params['D2'] * np.sin( 2*omega_t ) )
+        
+        elif model == 'lambertian':
+            ## First we need to find true anomaly
+            true_anomaly = params['m'].get_true_anomaly()
+
+            # Now computing alpha
+            alpha_phs = np.arccos( -np.sin( np.radians(params['w']) + true_anomaly ) * np.sin( np.radians( params['inc'] ) ) )
+
+            # Eccentricity factor
+            ecc_facs = ( 1 + params['ecc'] * np.cos( true_anomaly ) ) / ( 1 - params['ecc']**2 )
+
+            pc_model = params['ag'] * ( params['p'] * ecc_facs / params['ar'] )**2 * ( np.sin(alpha_phs) + (np.pi - alpha_phs)*np.cos(alpha_phs) ) / np.pi
+
+        return pc_model
+
+
+    def phase_curve_components_kelp(self, instruments=None, nrandom=50, median_models=False, one_plot=None, figsize=(16/1.5, 9/1.5), pycheops_binning=False, nos_bin_pc=30):
+        # -------------------------------------------
+        #         Do we want one plot?
+        # -------------------------------------------
+        # If instruments == None, then we will make one common plot for _all_ instruments
+        # Also, if all instruments are provided, this will make one common plot
+        # Otherwise, one plot per instrument
+        # However, sometimes we want to force one plot, so we have the option one_plot
+        if one_plot is None:
+            one_plot = True
+            if instruments != None:
+                if len(instruments) != len(self.dataset.inames_lc):
+                    one_plot = False
+            else:
+                instruments = self.dataset.inames_lc
+        
+        # -------------------------------------------
+        #      Number of median samples to calculate
+        # -------------------------------------------
+        ## If we only wanted to plot the median model, then we can increase the number of samples to calculate the median model, so that the median model looks smoother
+        if median_models:
+            nrandom = 1000
+            ## If we wanted to calculate the median model, we need to calculate it! So, we need to save all models for this.
+            kelp_thermal, kelp_homo_refl, kelp_inhomo_refl = [], [], []
+
+        # -------------------------------------------
+        #   Dummy time and phase for phase curve model
+        # -------------------------------------------
+        ### Find at least one fitted parameter so that we can find the total number of samples
+        fit_params = [i for i in self.dataset.priors if self.dataset.priors[i]['distribution'] != 'fixed']
+
+        if len(fit_params) != 0:
+            nos_samps = len(self.res.posteriors['posterior_samples'][fit_params[0]])
+        else:
+            nos_samps = 1000
+        
+        ### ------- Orbital period
+        try:
+            per = self.res.posteriors['posterior_samples']['P_p1']
+        except:
+            per = self.all_mods_ins[instruments[0]]['params'].per * np.ones(nos_samps)
+
+        ### ------- Transit time
+        try:
+            t0 = self.res.posteriors['posterior_samples']['t0_p1']
+        except:
+            t0 = self.all_mods_ins[instruments[0]]['params'].t0 * np.ones(nos_samps)
+
+        ### ------- Scaled semi-major axis
+        if 'a_p1' in self.res.model_parameters:
+            try:
+                ar = self.res.posteriors['posterior_samples']['a_p1']
+            except:
+                ## This means that a_p1 was not a free parameter -- so, let's access its prior value
+                ar = self.dataset.priors['a_p1']['cvalue'] * np.ones(nos_samps)
+        else:
+            ## If a_p1 is not in model parameters, that means we fitted for rho
+            try:
+                rho = self.res.posteriors['posterior_samples']['rho']
+            except:
+                ## This means that rho was not a free parameter -- so, let's access its prior value
+                rho = self.dataset.priors['rho']['cvalue'] * np.ones(nos_samps)
+            ar = rho_to_ar(rho=rho, per=per)
+        
+        dummy_phs = np.linspace(0., 1., 10000)
+        dummy_tim = np.nanmedian(t0) + ( dummy_phs * np.nanmedian(per) )
+
+        # -------------------------------------------
+        #     Computing detrended data and model
+        # -------------------------------------------
+        self.detrend_data(phmin=1.0, instruments=instruments)
+        self.detrend_model(instruments=instruments, phmin=1.0, highres=True)
+
+        # -------------------------------------------
+        #         Starting figure code:
+        #      one plot: do plt.figure() here
+        # -------------------------------------------
+        if one_plot:
+            fig = plt.figure(figsize=figsize)
+            gs = gd.GridSpec(2,1, height_ratios=[2,1])
+            ax1 = plt.subplot(gs[0])  # Top panel
+            ax2 = plt.subplot(gs[1])  # Bottom panel
+
+            # If there is one plot, then we also need to 
+            # collect all data to compute binned data
+            bin_phs, bin_fl, bin_fle, bin_res = np.array([]), np.array([]), np.array([]), np.array([])
+            # Also, in case we don't have highres model, we want to save all models before plotting
+            all_models_for_plotting = np.array([])
+
+        # ------------------------------------------------------------------------
+        # Creating a list of all fig, axes to return at the end of the function
+        # if one_plot==False
+        if not one_plot:
+            figs_all, axs1_all, axs2_all = [], [], []
+
+        for i in range(len(instruments)):
+
+            # -------------------------------------------
+            #         Starting figure code:
+            #    If not one plot: do plt.figure() 
+            #           inside the loop
+            # -------------------------------------------
+
+            if not one_plot:
+                fig = plt.figure(figsize=figsize)
+                gs = gd.GridSpec(2,1, height_ratios=[2,1])
+                ax1 = plt.subplot(gs[0])
+                ax2 = plt.subplot(gs[1])
+
+            # -------------------------------------------
+            #      Collecting the required data
+            # -------------------------------------------
+            # Detrended data
+            ## Sorting according to phase
+            idx_phs = np.argsort(self.phase[instruments[i]])
+
+            phs = self.phase[instruments[i]][idx_phs]
+            detrend_data = self.detrended_data[instruments[i]][idx_phs]
+            detrend_errs = self.detrended_errs[instruments[i]][idx_phs]
+
+            # Detrended model
+            ## Sorting according to phase
+            idx_phs_mod = np.argsort( self.phases_model[instruments[i]] )
+
+            phs_model = self.phases_model[instruments[i]][idx_phs_mod]
+            detrend_model = self.planet_only_models[instruments[i]][1][idx_phs_mod]
+
+            # Residuals
+            residuals = ( self.dataset.data_lc[instruments[i]] - self.models_all_ins[instruments[i]][1] )[idx_phs]
+
+            # If we have phase curve fitting, we will use ppm units for the y-axis
+            detrend_data, detrend_errs = (detrend_data-1.)*1e6, detrend_errs*1e6
+            detrend_model = (detrend_model-1.)*1e6
+
+            if one_plot:
+                # -------------------------------------------
+                #       Saving the data for binning 
+                #            outside the loop
+                # -------------------------------------------
+                bin_phs = np.hstack(( bin_phs, phs ))
+                bin_fl, bin_fle = np.hstack(( bin_fl, detrend_data )), np.hstack(( bin_fle, detrend_errs ))
+                bin_res = np.hstack(( bin_res, residuals ))
+                all_models_for_plotting = np.hstack(( all_models_for_plotting, detrend_model ))
+
+
+            try:
+                rprs = self.res.posteriors['posterior_samples']['p_p1']
+            except:
+                ## This means that p_p1 was not a free parameter -- so, let's access its prior value
+                rprs = self.dataset.priors['p_p1']['cvalue'] * np.ones(nos_samps)
+
+            # -----------------------------------------------------------
+            #        We will now compute the phase curve models
+            #.                   and plot them
+            # -----------------------------------------------------------
+
+            ## --- Thermal phase curve
+            if self.dataset.lc_options[instruments[i]]['KelpThmPCFit']:
+                try:
+                    hotspot_off = self.res.posteriors['posterior_samples']['hotspotoff_p1']
+                except:
+                    ## This means that hotspotoff_p1 was not a free parameter -- so, let's access its prior value
+                    hotspot_off = self.dataset.priors['hotspotoff_p1']['cvalue'] * np.ones(nos_samps)
+                
+                try:
+                    c11 = self.res.posteriors['posterior_samples']['cml11_p1']
+                except:
+                    ## This means that cml11_p1 was not a free parameter -- so, let's access its prior value
+                    c11 = self.dataset.priors['cml11_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    fprime = self.res.posteriors['posterior_samples']['fprime_p1']
+                except:
+                    ## This means that fprime_p1 was not a free parameter -- so, let's access its prior value
+                    fprime = self.dataset.priors['fprime_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    alpha = self.res.posteriors['posterior_samples']['alpha_p1']
+                except:
+                    ## This means that alpha_p1 was not a free parameter -- so, let's access its prior value
+                    alpha = self.dataset.priors['alpha_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    omega_drag = self.res.posteriors['posterior_samples']['wdrag_p1']
+                except:
+                    ## This means that wdrag_p1 was not a free parameter -- so, let's access its prior value
+                    omega_drag = self.dataset.priors['wdrag_p1']['cvalue'] * np.ones(nos_samps)
+                
+                idx = np.random.choice( np.arange(len(rprs)), size=nrandom, replace=False )
+                for rand in idx:
+                    thm_phs = juliet.utils.kelp_thermal_pc_model(times=dummy_tim, t0=t0[rand], per=per[rand], ar=ar[rand], rprs=rprs[rand],
+                                                                 filter_wavelength=self.res.kelp_filt_wav[instruments[i]], filter_transmittance=self.res.kelp_filt_trans[instruments[i]],
+                                                                 hotspot_offset=hotspot_off[rand], c11=c11[rand], fprime=fprime[rand], alpha=alpha[rand],
+                                                                 omega_drag=omega_drag[rand], Teff=self.res.stellar_teff, ntheta=self.res.kelp_ntheta,
+                                                                 nphi=self.res.kelp_nphi, nknots=self.res.kelp_thm_interpolation_knots)
+                    if not median_models:
+                        ax1.plot(dummy_phs, thm_phs*1e6, color='orangered', alpha=0.5, lw=1., zorder=25)
+                    else:
+                        kelp_thermal.append(thm_phs)
+            
+            if self.dataset.lc_options[instruments[i]]['KelpHomoPCFit']:
+                try:
+                    g = self.res.posteriors['posterior_samples']['g_p1']
+                except:
+                    ## This means that g_p1 was not a free parameter -- so, let's access its prior value
+                    g = self.dataset.priors['g_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    wsinglescat = self.res.posteriors['posterior_samples']['singlescat_p1']
+                except:
+                    ## This means that singlescat_p1 was not a free parameter -- so, let's access its prior value
+                    wsinglescat = self.dataset.priors['singlescat_p1']['cvalue'] * np.ones(nos_samps)
+
+                idx = np.random.choice( np.arange(len(rprs)), size=nrandom, replace=False )
+                for rand in idx:
+                    refl_pc = juliet.utils.kelp_homogeneous_refl_pc_model(times=dummy_tim, t0=t0[rand], per=per[rand], ar=ar[rand], rprs=rprs[rand],
+                                                                          g=g[rand], single_scat_albedo=wsinglescat[rand], nknots=self.res.kelp_refl_interpolation_knots)
+                    if not median_models:
+                        ax1.plot(dummy_phs, refl_pc*1e6, color='cornflowerblue', alpha=0.5, lw=1., zorder=25)
+                    else:
+                        kelp_homo_refl.append(refl_pc)
+
+            if self.dataset.lc_options[instruments[i]]['KelpInhomoPCFit']:
+                try:
+                    w0 = self.res.posteriors['posterior_samples']['w0_p1']
+                except:
+                    ## This means that w0_p1 was not a free parameter -- so, let's access its prior value
+                    w0 = self.dataset.priors['w0_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    wp = self.res.posteriors['posterior_samples']['wp_p1']
+                except:
+                    ## This means that wp_p1 was not a free parameter -- so, let's access its prior value
+                    wp = self.dataset.priors['wp_p1']['cvalue'] * np.ones(nos_samps)
+
+                try:
+                    agkelp = self.res.posteriors['posterior_samples']['agkelp_p1']
+                except:
+                    ## This means that agkelp_p1 was not a free parameter -- so, let's access its prior value
+                    agkelp = self.dataset.priors['agkelp_p1']['cvalue'] * np.ones(nos_samps)
+
+                if 'x1_p1' in self.res.model_parameters:
+                    try:
+                        x1 = self.res.posteriors['posterior_samples']['x1_p1']
+                    except:
+                        ## This means that x1_p1 was not a free parameter -- so, let's access its prior value
+                        x1 = self.dataset.priors['x1_p1']['cvalue'] * np.ones(nos_samps)
+
+                    try:
+                        x2 = self.res.posteriors['posterior_samples']['x2_p1']
+                    except:
+                        ## This means that x2_p1 was not a free parameter -- so, let's access its prior value
+                        x2 = self.dataset.priors['x2_p1']['cvalue'] * np.ones(nos_samps)
+                else:
+                    try:
+                        x1prime = self.res.posteriors['posterior_samples']['x1prime_p1']
+                    except:
+                        ## This means that x1prime_p1 was not a free parameter -- so, let's access its prior value
+                        x1prime = self.dataset.priors['x1prime_p1']['cvalue'] * np.ones(nos_samps)
+                    
+                    try:
+                        x2prime = self.res.posteriors['posterior_samples']['x2prime_p1']
+                    except:
+                        ## This means that x2prime_p1 was not a free parameter -- so, let's access its prior value
+                        x2prime = self.dataset.priors['x2prime_p1']['cvalue'] * np.ones(nos_samps)
+
+                    ## And now, we have to convert x1prime and x2prime to x1 and x2, respectively.
+                    x1, x2 = np.rad2deg( np.arcsin( np.sqrt(x1prime) ) ), np.rad2deg( np.arcsin( np.sqrt(x2prime) ) )
+                
+                idx = np.random.choice( np.arange(len(rprs)), size=nrandom, replace=False )
+                for rand in idx:
+                    inhomo_refl_pc = juliet.utils.kelp_inhomogeneous_refl_pc_model(times=dummy_tim, t0=t0[rand], per=per[rand], ar=ar[rand], rprs=rprs[rand],
+                                                                                   w0=w0[rand], wp=wp[rand], Ag=agkelp[rand], x1=x1[rand], x2=x2[rand],
+                                                                                   nknots=self.res.kelp_refl_interpolation_knots)
+                    if not median_models:
+                        ax1.plot(dummy_phs, inhomo_refl_pc*1e6, color='mediumslateblue', alpha=0.5, lw=1., zorder=25)
+                    else:
+                        kelp_inhomo_refl.append(inhomo_refl_pc)
+
+            #if self.dataset.lc_options[instruments[i]]['CowanAgolPCFit']:
+
+            # -------------------------------------------
+            #         Top: Phase curve
+            # -------------------------------------------
+            ax1.errorbar(phs, detrend_data, fmt='.', markersize=1., alpha=0.3, color='k', zorder=1)
+            lbls = 'Total model' if i == 0 else None
+            ax1.plot(phs_model, detrend_model, color='gray', lw=2.5, zorder=1000, label=lbls)
+            ax1.axhline(0.0, color='k', ls='--', lw=1.5, zorder=45)
+
+            
+            # Limits
+            ax1.set_xlim(0., 1.)
+            ## For y-lim; we have baseline of 0, we can leave half occultation depth/phase amplitude below and above
+            ylen = np.ptp( detrend_model[(phs_model > 0.1) & (phs_model < 0.9)] )
+            ax1.set_ylim([-0.4*ylen, 1.5*ylen])
+
+            # -------------------------------------------
+            #     Bottom: phase curve residuals
+            # -------------------------------------------
+            ax2.errorbar(phs, residuals*1e6, fmt='.', markersize=1., alpha=0.3, color='k', zorder=1)
+            ax2.axhline(y=0., ls='--', color='k', zorder=10)
+
+            # Limits
+            ax2.set_xlim(0., 1.)
+
+            # -------------------------------------------
+            #        Binned data: For PHASE CURVE
+            # -------------------------------------------
+            ## We do binned data here: ONLY if we don't have one plot
+            if not one_plot:
+                if not pycheops_binning:
+                    bin_phs_pc, bin_fl_pc, bin_fle_pc = juliet.utils.bin_data(x=phs, y=detrend_data, n_bin=int( len(phs)/nos_bin_pc ), yerr=detrend_errs)
+                    _, bin_res_pc, bin_reserr_pc = juliet.utils.bin_data(x=phs, y=residuals*1e6, n_bin=int( len(phs)/nos_bin_pc ), yerr=detrend_errs)
+                else:
+                    bin_phs_pc, bin_fl_pc, bin_fle_pc, _ = lcbin(time=phs, flux=detrend_data, binwidth=1/nos_bin_pc)
+                    _, bin_res_pc, bin_reserr_pc, _ = lcbin(time=phs, flux=residuals*1e6, binwidth=1/nos_bin_pc)
+
+                # Plotting them
+                ax1.errorbar(bin_phs_pc, bin_fl_pc, yerr=bin_fle_pc, fmt='.', c='k', elinewidth=0.7, capthick=0.7, markersize=1, capsize=1, zorder=100)
+                ax2.errorbar(bin_phs_pc, bin_res_pc, yerr=bin_reserr_pc, fmt='.', c='k', elinewidth=0.7, capthick=0.7, markersize=1, capsize=1, mfc='white', zorder=100)
+
+                ax2.set_ylim(np.nanmedian(bin_res_pc)-5*pipe_mad(bin_res_pc), np.nanmedian(bin_res_pc)+5*pipe_mad(bin_res_pc))
+
+            if not one_plot:
+                # ---------------------------------------------------
+                #           Figure labels etc.
+                # ---------------------------------------------------
+
+                # ------------------------
+                #.   Transits
+                # ------------------------
+                ## Removing x-axis labels of top panels
+                ax1.xaxis.set_major_formatter(plt.NullFormatter())
+                ## x-and y-labels
+                ax1.set_ylabel('Normalised flux [ppm]')
+                
+                ax2.set_xlabel('Orbital phase')
+                ax2.set_ylabel('Residuals [ppm]')
+
+                # Saving figs and axes if not one_plot
+                figs_all.append(fig)
+                axs1_all.append(ax1)
+                axs2_all.append(ax2)
+
+        # -------------------------------------------------------------
+        #            Now, we calculate and plot the median
+        #               models if median_models = True
+        # -------------------------------------------------------------
+        if median_models:
+            if kelp_thermal != []:
+                median_kelpthm = np.nanmedian( np.vstack(kelp_thermal), axis=0 )
+                ax1.plot(dummy_phs, median_kelpthm*1e6, color='orangered', alpha=1., lw=1.5, zorder=50, label='Thermal component (kelp)')
+            
+            if kelp_homo_refl != []:
+                median_kelphomoref = np.nanmedian( np.vstack(kelp_homo_refl), axis=0 )
+                ax1.plot(dummy_phs, median_kelphomoref*1e6, color='dodgerblue', alpha=1., lw=1.5, zorder=50, label='Homogeneous reflection (kelp)')
+            
+            if kelp_inhomo_refl != []:
+                median_kelpinhomorefl = np.nanmedian( np.vstack(kelp_inhomo_refl), axis=0 )
+                ax1.plot(dummy_phs, median_kelpinhomorefl*1e6, color='green', alpha=1., lw=1.5, zorder=50, label='Inhomogeneous reflection (kelp)')
+
+        
+        # -------------------------------------------------------------
+        #            Now, we plot the binned data when 
+        #                    we have one plot
+        # -------------------------------------------------------------
+        if one_plot:# and (not highres):
+            # -------------------------------------------
+            #        Binned data: For PHASE CURVE
+            # -------------------------------------------
+            if not pycheops_binning:
+                bin_phs_pc, bin_fl_pc, bin_fle_pc = juliet.utils.bin_data(x=bin_phs, y=bin_fl, n_bin=int( len(bin_phs)/nos_bin_pc ), yerr=bin_fle)
+                _, bin_res_pc, bin_reserr_pc = juliet.utils.bin_data(x=bin_phs, y=bin_res*1e6, n_bin=int( len(bin_phs)/nos_bin_pc ), yerr=bin_fle)
+            else:
+                bin_phs_pc, bin_fl_pc, bin_fle_pc, _ = lcbin(time=bin_phs, flux=bin_fl, binwidth=1/nos_bin_pc)
+                _, bin_res_pc, bin_reserr_pc, _ = lcbin(time=bin_phs, flux=bin_res*1e6, binwidth=1/nos_bin_pc)
+
+            # Plotting them
+            ax1.errorbar(bin_phs_pc, bin_fl_pc, yerr=bin_fle_pc, fmt='.', c='k', elinewidth=0.7, capthick=0.7, markersize=1, capsize=1, zorder=100)
+            ax2.errorbar(bin_phs_pc, bin_res_pc, yerr=bin_reserr_pc, fmt='.', c='k', elinewidth=0.7, capthick=0.7, markersize=1, capsize=1, zorder=100)
+
+            ax2.set_ylim(np.nanmedian(bin_res_pc)-5*pipe_mad(bin_res_pc), np.nanmedian(bin_res_pc)+5*pipe_mad(bin_res_pc))
+
+            # ------------------------
+            #.   Figure labels etc.
+            # ------------------------
+            ## Removing x-axis labels of top panels
+            ax1.xaxis.set_major_formatter(plt.NullFormatter())
+
+            ## x-and y-labels
+            ax1.set_ylabel('Normalised flux [ppm]')
+            
+            ax2.set_xlabel('Orbital phase')
+            ax2.set_ylabel('Residuals [ppm]')
+
+            # Legend
+        if median_models:
+            ax1.legend(bbox_to_anchor=(0., 1.02, 1., .102), loc='lower left', ncols=2, mode="expand", borderaxespad=0.)
+
+        ## Depending on one_plot, we return the appropriate objects
+        if not one_plot:
+            return figs_all, axs1_all, axs2_all
+        else:
+            return fig, ax1, ax2
+
+
     def plot_fake_allan_deviation(self, instruments=None, binmax=10, method='pipe', timeunit=None):
         """Compute and plot per-instrument noise-vs-bin-size curves.
 
@@ -1809,8 +2348,9 @@ class julietPlots(object):
         #      Let's now compute the residuals 
         #        needed to plot the GP model
         #   The total juliet model is:
-        #      y = T*F1 + F2 + GP + LM
-        #     => GP = y - T*F1 - F2 - LM
+        #      y = [ T*F1 + F2 + LM ] * NLM + GP
+        #     => GP = y - [ T*F1 + F2 + LM ] * NLM
+        #  (or, + NLM if it is an additive model)
         # -------------------------------------------
         gp_model_regressor, self.gp_data = {}, {}
         gp_med_model, gp_up68, gp_lo68 = {}, {}, {}
@@ -1819,7 +2359,7 @@ class julietPlots(object):
             # We will keep it that way -- everything sorted according GP regressors
 
             ## -- We also need to compute linear model, if there is any
-            if instruments[i] in self.dataset.lm_lc_arguments.keys():
+            if self._has_linear_model(instruments[i]):
                 linear_model = self.models_all_ins[instruments[i]][-1]['lm']
             else:
                 linear_model = 0.
@@ -1827,8 +2367,15 @@ class julietPlots(object):
             # -------------------------------------------
             #   GP data: i.e., data fitted to GP model
             # -------------------------------------------
-            self.gp_data[instruments[i]] = self.dataset.data_lc[instruments[i]] - ( self.F1[instruments[i]] * self.planet_only_models[instruments[i]][1] ) -\
-                                           self.F2[instruments[i]] - linear_model
+            deterministic_model = ( self.F1[instruments[i]] * self.planet_only_models[instruments[i]][1] ) +\
+                                  self.F2[instruments[i]] + linear_model
+            
+            ## -- And the non-linear model, if there is any
+            non_linear_model, multiplicative = self._non_linear_model(instruments[i])
+            if non_linear_model is not None:
+                deterministic_model = deterministic_model * non_linear_model if multiplicative else deterministic_model + non_linear_model
+
+            self.gp_data[instruments[i]] = self.dataset.data_lc[instruments[i]] - deterministic_model
             
             # -------------------------------------------
             #  And GP model -- we need to compute them
@@ -2032,6 +2579,630 @@ class julietPlots(object):
         gp_quantiles[1, :], gp_quantiles[2, :] = gp_mean + gp_std, gp_mean - gp_std
 
         return gp_quantiles
+
+    # ------------------------------------------------------------------------------------
+    #
+    #                               Radial velocities
+    #
+    #   The radial velocity model in juliet for a given instrument is:
+    #       y = Keplerians + trend + mu + LM + GP
+    #   (juliet does not apply non-linear functions to radial velocities.)
+    #
+    #   We compute all components ourselves, for the same posterior draws, rather than
+    #   using ``res.rv.evaluate(..., return_components=True)`` because that does not work
+    #   when there are more than one RV instruments. The total model is the same.
+    #
+    # ------------------------------------------------------------------------------------
+
+    def _rv_instruments(self, instruments=None):
+        """List of RV instruments (all if None); raises an error if they are not in the dataset"""
+        all_ins = self.dataset.inames_rv
+        if not all_ins:
+            raise ValueError('There are no radial velocities in this fit.')
+        if instruments is None:
+            return list(all_ins)
+        if isinstance(instruments, str):
+            instruments = [instruments]
+        for ins in instruments:
+            if ins not in all_ins:
+                raise ValueError('Radial velocities are not found for instrument ' + str(ins))
+        return list(instruments)
+
+    def _rv_params(self):
+        """Posterior draws (the same for all RV models) of all parameters, including the fixed ones"""
+        if self.rv_draws is None:
+            post_samps = self.res.posteriors['posterior_samples']
+            nos_samps = len(post_samps['unnamed'])
+            nos_draws = min(self.nsamps, nos_samps)
+            idx = np.random.choice( np.arange(nos_samps), size=nos_draws, replace=False )
+
+            draws = {}
+            for i in self.dataset.priors.keys():
+                if self.dataset.priors[i]['distribution'] == 'fixed':
+                    draws[i] = self.dataset.priors[i]['hyperparameters'] * np.ones(nos_draws)
+            for i in post_samps.keys():
+                if ( i != 'unnamed' ) and ( np.shape(post_samps[i]) == (nos_samps,) ):
+                    draws[i] = post_samps[i][idx]
+            self.rv_draws = draws
+        return self.rv_draws
+
+    def _rv_keplerian(self, planet, times, ndraws=None):
+        """Keplerian of a planet for (first ``ndraws``) posterior draws, shape (draws, times)"""
+        import radvel
+
+        pars = self._rv_params()
+        per, t0, K = pars['P_' + planet][:ndraws], pars['t0_' + planet][:ndraws], pars['K_' + planet][:ndraws]
+
+        # Eccentricity and omega, depending on the parametrization
+        parametrization = self.dataset.rv_options['ecc_parametrization'][int(planet[1:])]
+        if parametrization == 0:
+            ecc, omega = pars['ecc_' + planet][:ndraws], np.radians( pars['omega_' + planet][:ndraws] )
+        elif parametrization == 1:
+            ecosw, esinw = pars['ecosomega_' + planet][:ndraws], pars['esinomega_' + planet][:ndraws]
+            ecc, omega = np.sqrt( ecosw**2 + esinw**2 ), np.arctan2( esinw, ecosw )
+        else:
+            secosw, sesinw = pars['secosomega_' + planet][:ndraws], pars['sesinomega_' + planet][:ndraws]
+            ecc, omega = secosw**2 + sesinw**2, np.arctan2( sesinw, secosw )
+
+        times = np.asarray(times, dtype=float)
+        models = np.zeros( (len(per), len(times)) )
+        for i in range(len(per)):
+            tperi = radvel.orbit.timetrans_to_timeperi(t0[i], per[i], ecc[i], omega[i])
+            models[i,:] = radvel.kepler.rv_drive( times, np.array([per[i], tperi, ecc[i], omega[i], K[i]]) )
+        return models
+
+    def _rv_trend(self, times, ndraws=None):
+        """Linear or quadratic trend for (first ``ndraws``) posterior draws, shape (draws, times)"""
+        pars = self._rv_params()
+        nos_draws = len( pars['mu_' + self.dataset.inames_rv[0]][:ndraws] )
+        trend = np.zeros( (nos_draws, len(times)) )
+
+        if self.dataset.rv_options['fitrvline'] or self.dataset.rv_options['fitrvquad']:
+            delta_t = np.asarray(times)[None, :] - self.res.rv.ta
+            trend = trend + pars['rv_intercept'][:ndraws, None] + ( pars['rv_slope'][:ndraws, None] * delta_t )
+            if self.dataset.rv_options['fitrvquad']:
+                trend = trend + ( pars['rv_quad'][:ndraws, None] * delta_t**2 )
+        return trend
+
+    def _rv_deterministic(self, instrument):
+        """All deterministic components at the times of the data, for all posterior draws"""
+        pars, rv = self._rv_params(), self.res.rv
+        times = self.dataset.times_rv[instrument]
+
+        comps = {}
+        comps['planets'] = { 'p' + str(i) : self._rv_keplerian('p' + str(i), times) for i in self.dataset.numbering_rv_planets }
+        comps['trend'] = self._rv_trend(times)
+        comps['mu'] = pars['mu_' + instrument]
+        comps['lm'] = np.zeros( comps['trend'].shape )
+        if rv.lm_boolean[instrument]:
+            for i in range(rv.lm_n[instrument]):
+                theta = pars['theta' + str(i) + '_' + rv.theta_iname[str(i) + instrument]]
+                comps['lm'] = comps['lm'] + theta[:, None] * rv.lm_arguments[instrument][:, i][None, :]
+
+        comps['deterministic'] = sum(comps['planets'].values()) + comps['trend'] + comps['mu'][:, None] + comps['lm']
+        return comps
+
+    def _rv_gp_options(self, instrument):
+        """GP object used for an instrument and if it is global (one GP for all RV instruments)"""
+        is_global = self.dataset.global_rv_model
+        options = self.dataset.rv_options['global_model'] if is_global else self.dataset.rv_options[instrument]
+        return ( options['noise_model'] if options['GPDetrend'] else None ), is_global
+
+    def _rv_gp_regressors(self, instrument):
+        """GP regressors of an instrument at the times of the data"""
+        noise_model, is_global = self._rv_gp_options(instrument)
+        return noise_model.X[self.dataset.instrument_indexes_rv[instrument]] if is_global else noise_model.X
+
+    def _rv_gp_is_time(self, instrument):
+        regressors = self._rv_gp_regressors(instrument)
+        return ( np.ndim(regressors) == 1 ) and np.allclose(regressors, self.dataset.times_rv[instrument], rtol=0., atol=1e-6)
+
+    def _rv_gp(self, instrument, regressors, ndraws=None, comps=None):
+        """GP models at given regressors, conditioned on the data, in the same manner as juliet
+
+        Returns the GP mean for (first ``ndraws``) posterior draws, shape (draws, regressors), and the predictive standard
+        deviation of the GP for the median parameters."""
+        noise_model, is_global = self._rv_gp_options(instrument)
+        pars = self._rv_params()
+
+        # First, residuals and errors: if it is a global GP, then we need them for all instruments.
+        gp_instruments = self.dataset.inames_rv if is_global else [instrument]
+        all_comps = { ins : comps if ( ins == instrument and comps is not None ) else self._rv_deterministic(ins) for ins in gp_instruments }
+
+        nos_draws = len( pars['mu_' + instrument] )
+        if is_global:
+            residuals = np.zeros( (nos_draws, len(self.dataset.t_rv)) )
+            variances = np.zeros( residuals.shape )
+            for ins in gp_instruments:
+                idx = self.dataset.instrument_indexes_rv[ins]
+                residuals[:, idx] = self.dataset.data_rv[ins] - all_comps[ins]['deterministic']
+                variances[:, idx] = self.dataset.errors_rv[ins]**2 + pars['sigma_w_' + ins][:, None]**2
+        else:
+            residuals = self.dataset.data_rv[instrument] - all_comps[instrument]['deterministic']
+
+        def predict(parameter_values, resids, variance, **kwargs):
+            noise_model.set_parameter_vector(parameter_values)
+            if is_global:
+                ## A global GP doesn't have a jitter term, so jitters are added to the errorbars
+                noise_model.yerr = np.sqrt(variance)
+                noise_model.compute_GP()
+            return noise_model.GP.predict(resids, regressors, return_cov=False, **kwargs)
+
+        gp_models = np.zeros( (nos_draws if ndraws is None else min(ndraws, nos_draws), len(regressors)) )
+        for i in range(gp_models.shape[0]):
+            gp_models[i,:] = predict( { j : pars[j][i] for j in pars.keys() }, residuals[i,:], variances[i,:] if is_global else None )
+
+        _, gp_var = predict( { j : np.median(pars[j]) for j in pars.keys() }, np.median(residuals, axis=0),\
+                             np.median(variances, axis=0) if is_global else None, return_var=True )
+
+        return gp_models, np.sqrt( np.clip(gp_var, 0., None) )
+
+    def _rv_model(self, instrument):
+        """All models at the times of the data. It is computed only once per instrument."""
+        if instrument not in self.rv_models.keys():
+            model = self._rv_deterministic(instrument)
+            model['gp'], model['gp_std'] = np.zeros( model['trend'].shape ), np.zeros( model['trend'].shape[1] )
+            if self._rv_gp_options(instrument)[0] is not None:
+                model['gp'], model['gp_std'] = self._rv_gp(instrument, self._rv_gp_regressors(instrument), comps=model)
+            model['full'] = model['deterministic'] + model['gp']
+
+            # Residuals (from the median model), and errors including the jitter
+            model['residuals'] = self.dataset.data_rv[instrument] - np.median(model['full'], axis=0)
+            jitter = np.median( self._rv_params()['sigma_w_' + instrument] )
+            model['errors'] = np.sqrt( self.dataset.errors_rv[instrument]**2 + jitter**2 )
+            self.rv_models[instrument] = model
+        return self.rv_models[instrument]
+
+    def _rv_time_grid(self, times):
+        """Time grid that resolves the orbit with the shortest period"""
+        per = min([ np.median(self._rv_params()['P_p' + str(i)]) for i in self.dataset.numbering_rv_planets ])
+        pad = 0.02 * max(np.ptp(times), 1.)
+        nos_points = int( np.clip( 25 * ( np.ptp(times) + 2*pad ) / per, 1000, 50000 ) )
+        return np.linspace( np.min(times) - pad, np.max(times) + pad, nos_points )
+
+    @staticmethod
+    def _rv_quantiles(models):
+        """Median, upper and lower 68% credible interval"""
+        lo_68CI, med, up_68CI = np.percentile(models, [16., 50., 84.], axis=0)
+        return med, up_68CI, lo_68CI
+
+    @staticmethod
+    def _rv_label(label, unit):
+        return label if unit is None else label + ' [' + unit + ']'
+
+    @staticmethod
+    def _rv_time_reference(times):
+        """BJDs are plotted with respect to a reference time, so that the labels are readable"""
+        tref = np.floor( np.min(times) )
+        return ( tref, 'Time [BJD $-$ ' + str(int(tref)) + ']' ) if tref > 1e4 else ( 0., 'Time' )
+
+    def _rv_marker(self, instrument):
+        """Each RV instrument has its own colour and marker (the same in all plots)"""
+        colors = ['dodgerblue', '#1baf7a', '#eda100', '#4a3aa7', '#e87ba4', '#008300', '#7f7f7f', '#8c564b']
+        idx = self.dataset.inames_rv.index(instrument)
+        return dict(fmt='osD^vP*X'[idx % 8], color=colors[idx % 8], markersize=5, elinewidth=1., mec='white', mew=0.5)
+
+    @staticmethod
+    def _rv_plot_models(ax, x, models, quantile_models, nrandom):
+        """Plot the median model with either quantile models or random models"""
+        med, up_68CI, lo_68CI = julietPlots._rv_quantiles(models)
+        ax.plot(x, med, color='navy', lw=1.5, zorder=50)
+        if quantile_models:
+            ax.fill_between(x, y1=lo_68CI, y2=up_68CI, color='orangered', alpha=0.4, lw=0., zorder=25)
+        else:
+            for rand in range( min(nrandom, models.shape[0]) ):
+                ax.plot(x, models[rand,:], color='orangered', alpha=0.3, lw=0.8, zorder=25)
+
+    def full_model_rv(self, instruments=None, save=False, nrandom=50, quantile_models=True, highres=None, figsize=(16/1.5, 9/1.5), unit=None):
+        """Plot the full fitted radial velocity model for one or more instruments.
+
+        This method creates a figure per instrument showing the observed
+        radial velocities with the fitted (full) model overplotted and a
+        residuals panel beneath. The full model includes Keplerians of all
+        planets, trend, linear model and GP. The (median) systemic velocity is
+        subtracted from the data and models, and jitter is added to the
+        errorbars.
+
+        Parameters
+        ----------
+        instruments : list, str or None
+            RV instruments to plot. If ``None``, all RV instruments are plotted.
+        save : bool, optional
+            If ``True``, each figure is saved to
+            ``<input_folder>/full_model_rv_<instrument>.png``. Default ``False``.
+        nrandom : int, optional
+            Number of random posterior-sample models to draw when
+            ``quantile_models`` is ``False``. Default is 50.
+        quantile_models : bool, optional
+            If ``True``, plot the 68% credible interval as a filled band;
+            if ``False``, plot ``nrandom`` random posterior models instead.
+        highres : bool or None, optional
+            If ``True``, plot the model on a fine time grid; if ``False``, only at
+            the times of the data. The time grid can not be used when there are
+            linear regressors, or GP regressors other than time, because they
+            are only known at the times of the data. Default ``None`` uses the
+            time grid whenever it is possible.
+        figsize : tuple, optional
+            Figure size passed to matplotlib. Default ``(16/1.5, 9/1.5)``.
+        unit : str or None, optional
+            Unit of the radial velocities for the axis labels, e.g., ``'m/s'``.
+
+        Returns
+        -------
+        all_fig, all_axs1, all_axs2 : lists
+            Figures, top-panel axes (data + model) and bottom-panel axes
+            (residuals), one per instrument.
+        """
+        instruments = self._rv_instruments(instruments)
+
+        all_fig, all_axs1, all_axs2 = [], [], []
+        for ins in instruments:
+            has_gp = self._rv_gp_options(ins)[0] is not None
+            grid_possible = ( not self.res.rv.lm_boolean[ins] ) and ( ( not has_gp ) or self._rv_gp_is_time(ins) )
+            if highres and not grid_possible:
+                raise ValueError('highres model is not possible for ' + ins + ': linear regressors, or GP regressors, are only known at the times of the data.')
+            use_grid = grid_possible if highres is None else highres
+
+            # Data
+            model = self._rv_model(ins)
+            idx = np.argsort(self.dataset.times_rv[ins])
+            tim_ins, rv_ins = self.dataset.times_rv[ins][idx], self.dataset.data_rv[ins][idx]
+            rve_ins, residuals = model['errors'][idx], model['residuals'][idx]
+            mu = np.median(model['mu'])
+            tref, xlabel = self._rv_time_reference(tim_ins)
+
+            # And figure
+            fig = plt.figure(figsize=figsize)
+            gs = gd.GridSpec(2,1, height_ratios=[2,1])
+
+            # Top panel
+            ax1 = plt.subplot(gs[0])
+            marker = self._rv_marker(ins)
+            ax1.errorbar(tim_ins-tref, rv_ins-mu, yerr=rve_ins, zorder=60, **marker)
+            if use_grid:
+                ## The time grid can be very long, so we use at most 300 draws here
+                tim_model, ndraws = self._rv_time_grid(tim_ins), 300
+                full_models = self._rv_trend(tim_model, ndraws) + model['mu'][:ndraws, None]
+                for i in self.dataset.numbering_rv_planets:
+                    full_models = full_models + self._rv_keplerian('p' + str(i), tim_model, ndraws)
+                if has_gp:
+                    full_models = full_models + self._rv_gp(ins, tim_model, ndraws, comps=model)[0]
+                self._rv_plot_models(ax1, tim_model-tref, full_models-mu, quantile_models, nrandom)
+                xlim = [ tim_model[0]-tref, tim_model[-1]-tref ]
+            else:
+                ## The model is only known at the times of the data: we should not join them with lines
+                full_models = model['full'][:, idx] - mu
+                med, up_68CI, lo_68CI = self._rv_quantiles(full_models)
+                if quantile_models:
+                    ax1.errorbar(tim_ins-tref, med, yerr=[med-lo_68CI, up_68CI-med], fmt='none', ecolor='orangered', elinewidth=4, alpha=0.5, zorder=70)
+                else:
+                    for rand in range( min(nrandom, full_models.shape[0]) ):
+                        ax1.plot(tim_ins-tref, full_models[rand,:], '_', color='orangered', alpha=0.3, zorder=70)
+                ax1.plot(tim_ins-tref, med, '_', color='navy', markersize=10, mew=2, zorder=80)
+                pad = 0.02 * max(np.ptp(tim_ins), 1.)
+                xlim = [ tim_ins[0]-tref-pad, tim_ins[-1]-tref+pad ]
+
+            ax1.set_ylabel(self._rv_label('RV $-$ offset', unit))
+            ax1.set_title('Full fitted model for instrument ' + str(ins))
+            ax1.set_xlim(xlim)
+            ax1.xaxis.set_major_formatter(plt.NullFormatter())
+
+            # Bottom panel
+            ax2 = plt.subplot(gs[1])
+            ax2.errorbar(tim_ins-tref, residuals, yerr=rve_ins, **marker)
+            ax2.axhline(y=0.0, c='black', ls='--', zorder=1)
+            ax2.set_ylabel(self._rv_label('Residuals', unit))
+            ax2.set_xlabel(xlabel)
+            ax2.set_xlim(xlim)
+
+            all_fig.append(fig)
+            all_axs1.append(ax1)
+            all_axs2.append(ax2)
+
+            if save:
+                fig.savefig(self.input_folder + '/full_model_rv_' + ins + '.png', dpi=250)
+
+        return all_fig, all_axs1, all_axs2
+
+    def _rv_plot_folded(self, ax1, ax2, planet, instruments, phmin, nrandom, quantile_models, nos_bin):
+        """Plot phase folded radial velocities of one planet (ax1) and residuals (ax2)"""
+        pars = self._rv_params()
+        per, t0 = np.median(pars['P_' + planet]), np.median(pars['t0_' + planet])
+
+        # Model
+        phs_model = np.linspace(phmin-1., phmin, 1000)
+        self._rv_plot_models(ax1, phs_model, self._rv_keplerian(planet, t0 + (phs_model*per)), quantile_models, nrandom)
+
+        # Data: everything other than the Keplerian of this planet is subtracted
+        all_phs, all_rv, all_rve, all_res = [], [], [], []
+        for ins in instruments:
+            model = self._rv_model(ins)
+            phs = juliet.utils.get_phases(self.dataset.times_rv[ins], P=per, t0=t0, phmin=phmin)
+            rv_planet = model['residuals'] + np.median(model['planets'][planet], axis=0)
+
+            ax1.errorbar(phs, rv_planet, yerr=model['errors'], label=ins, alpha=0.7, zorder=60, **self._rv_marker(ins))
+            ax2.errorbar(phs, model['residuals'], yerr=model['errors'], alpha=0.7, zorder=60, **self._rv_marker(ins))
+
+            all_phs.append(phs), all_rv.append(rv_planet), all_rve.append(model['errors']), all_res.append(model['residuals'])
+
+        # Binned data: weighted means in bins of equal width in phase (points are generally not distributed equally in phase)
+        if nos_bin:
+            all_phs, all_res = np.hstack(all_phs), np.hstack(all_res)
+            all_rv, weights = np.hstack(all_rv), 1. / np.hstack(all_rve)**2
+            bin_no = np.floor( (all_phs - (phmin-1.)) * nos_bin ).astype(int)
+            for i in np.unique(bin_no):
+                wei = weights[bin_no == i]
+                bin_phs, bin_err = np.average(all_phs[bin_no == i], weights=wei), 1. / np.sqrt(np.sum(wei))
+                for ax, data in zip([ax1, ax2], [all_rv, all_res]):
+                    ax.errorbar(bin_phs, np.average(data[bin_no == i], weights=wei), yerr=bin_err, fmt='o', c='navy', elinewidth=2, capthick=2, capsize=3, mfc='white', zorder=100)
+
+        ax2.axhline(y=0., ls='--', color='k', zorder=1)
+        ax1.set_xlim(phmin-1., phmin)
+        ax2.set_xlim(phmin-1., phmin)
+        ax2.set_xlabel('Orbital phase')
+
+    def phase_folded_rv(self, phmin=0.5, instruments=None, planet='p1', nrandom=50, quantile_models=True, figsize=(16/1.5, 9/1.5), nos_bin=10, save=False, unit=None):
+        """Plot phase-folded radial velocities and the Keplerian model of one planet.
+
+        Everything other than the Keplerian of the given planet (systemic
+        velocities, trend, linear models, GPs and Keplerians of other planets) is
+        subtracted from the data. Jitter is added to the errorbars. The
+        transit (inferior conjunction) is at phase 0.
+
+        Parameters
+        ----------
+        phmin : float, optional
+            Phases larger than this value are wrapped to negative phases, i.e., the
+            phases are between ``phmin-1`` and ``phmin``. Default ``0.5``.
+        instruments : list, str or None, optional
+            RV instruments to plot (all in one plot, with different colours). If
+            ``None``, all RV instruments are used.
+        planet : str, optional
+            Planet identifier used in the juliet fit (e.g., 'p1', 'p2', etc.).
+            Default is 'p1'.
+        nrandom : int, optional
+            Number of random posterior-sample models to draw when
+            ``quantile_models`` is ``False``. Default ``50``.
+        quantile_models : bool, optional
+            If ``True``, display the 68% credible interval as a filled
+            band; if ``False``, overplot ``nrandom`` random posterior
+            samples. Default ``True``.
+        figsize : tuple, optional
+            Figure size passed to matplotlib. Default ``(16/1.5, 9/1.5)``.
+        nos_bin : int, optional
+            Number of bins in the full orbit (bins without data are not shown).
+            Use 0 for no binning. Default is 10.
+        save : bool, optional
+            If ``True``, the figure is saved to
+            ``<input_folder>/phase_folded_rv_<planet>.png``. Default ``False``.
+        unit : str or None, optional
+            Unit of the radial velocities for the axis labels, e.g., ``'m/s'``.
+
+        Returns
+        -------
+        fig, ax1, ax2 :
+            Figure, top-panel axes (data + model) and bottom-panel axes (residuals).
+        """
+        instruments = self._rv_instruments(instruments)
+        self._check_rv_planet(planet)
+
+        fig = plt.figure(figsize=figsize)
+        gs = gd.GridSpec(2,1, height_ratios=[2,1])
+        ax1, ax2 = plt.subplot(gs[0]), plt.subplot(gs[1])
+
+        self._rv_plot_folded(ax1, ax2, planet=planet, instruments=instruments, phmin=phmin, nrandom=nrandom, quantile_models=quantile_models, nos_bin=nos_bin)
+
+        ax1.xaxis.set_major_formatter(plt.NullFormatter())
+        ax1.set_ylabel(self._rv_label('RV', unit))
+        ax2.set_ylabel(self._rv_label('Residuals', unit))
+        if len(instruments) > 1:
+            ax1.legend(loc='best')
+
+        if save:
+            fig.savefig(self.input_folder + '/phase_folded_rv_' + planet + '.png', dpi=250)
+
+        return fig, ax1, ax2
+
+    def _check_rv_planet(self, planet):
+        all_planets = [ 'p' + str(i) for i in self.dataset.numbering_rv_planets ]
+        if planet not in all_planets:
+            raise ValueError('There is no RV model for planet ' + str(planet) + '; planets with RV models are ' + ', '.join(all_planets))
+
+    def plot_rv(self, instruments=None, nrandom=50, quantile_models=True, figsize=None, nos_bin=10, save=False, unit=None):
+        """Overview figure of radial velocities: time series and phase folded orbits.
+
+        The first column shows the time series, with systemic velocities, linear
+        models and GPs subtracted from the data, along with Keplerians + trend
+        model. The other columns show phase folded radial velocities, as in
+        :meth:`phase_folded_rv`, one column per planet. Residuals are at the bottom.
+
+        Parameters
+        ----------
+        instruments : list, str or None, optional
+            RV instruments to plot. If ``None``, all RV instruments are used.
+        nrandom : int, optional
+            Number of random models to draw when ``quantile_models`` is ``False``.
+        quantile_models : bool, optional
+            Plot the 68% credible interval (``True``, default) or random models.
+        figsize : tuple or None, optional
+            Figure size; by default it depends on the number of planets.
+        nos_bin : int, optional
+            Number of bins in the full orbit; 0 for no binning. Default is 10.
+        save : bool, optional
+            If ``True``, the figure is saved to ``<input_folder>/rv.png``.
+        unit : str or None, optional
+            Unit of the radial velocities for the axis labels, e.g., ``'m/s'``.
+
+        Returns
+        -------
+        fig, axs :
+            Figure and array of axes with shape (2, 1 + number of planets).
+        """
+        instruments = self._rv_instruments(instruments)
+        planets = [ 'p' + str(i) for i in self.dataset.numbering_rv_planets ]
+        if figsize is None:
+            figsize = (16/1.5 + 4.*(len(planets)-1), 9/1.5)
+
+        fig, axs = plt.subplots(2, 1+len(planets), figsize=figsize, sharex='col', squeeze=False,\
+                                gridspec_kw=dict(height_ratios=[2,1], width_ratios=[1.5]+[1]*len(planets), hspace=0.08, wspace=0.15))
+        ## All residuals have the same y-axis, and so do all folded orbits. The time series has its own because it can include a trend.
+        for i in range(1, len(planets)+1):
+            axs[1,i].sharey(axs[1,0])
+            axs[1,i].tick_params(labelleft=False)
+            if i > 1:
+                axs[0,i].sharey(axs[0,1])
+                axs[0,i].tick_params(labelleft=False)
+
+        # First column: time series
+        all_times = np.hstack([ self.dataset.times_rv[ins] for ins in instruments ])
+        tref, xlabel = self._rv_time_reference(all_times)
+
+        tim_model, ndraws = self._rv_time_grid(all_times), 300
+        models = self._rv_trend(tim_model, ndraws) + sum([ self._rv_keplerian(pl, tim_model, ndraws) for pl in planets ])
+        self._rv_plot_models(axs[0,0], tim_model-tref, models, quantile_models, nrandom)
+
+        for ins in instruments:
+            model = self._rv_model(ins)
+            rv_ins = model['residuals'] + np.median( model['trend'] + sum(model['planets'].values()), axis=0 )
+            axs[0,0].errorbar(self.dataset.times_rv[ins]-tref, rv_ins, yerr=model['errors'], label=ins, zorder=60, **self._rv_marker(ins))
+            axs[1,0].errorbar(self.dataset.times_rv[ins]-tref, model['residuals'], yerr=model['errors'], zorder=60, **self._rv_marker(ins))
+
+        axs[1,0].axhline(y=0., ls='--', color='k', zorder=1)
+        axs[0,0].set_xlim(tim_model[0]-tref, tim_model[-1]-tref)
+        axs[0,0].set_ylabel(self._rv_label('RV $-$ offset', unit))
+        axs[1,0].set_ylabel(self._rv_label('Residuals', unit))
+        axs[1,0].set_xlabel(xlabel)
+
+        # Other columns: phase folded orbits
+        for i in range(len(planets)):
+            self._rv_plot_folded(axs[0,i+1], axs[1,i+1], planet=planets[i], instruments=instruments, phmin=0.5, nrandom=nrandom,\
+                                 quantile_models=quantile_models, nos_bin=nos_bin)
+            axs[0,i+1].set_title('Planet ' + planets[i])
+            axs[1,i+1].set_xticks([-0.4, -0.2, 0., 0.2, 0.4])
+
+        if len(instruments) > 1:
+            axs[0,0].legend(loc='best')
+
+        if save:
+            fig.savefig(self.input_folder + '/rv.png', dpi=250)
+
+        return fig, axs
+
+    def plot_gp_rv(self, instruments=None, nrandom=50, quantile_models=True, figsize=(16/1.5, 9/1.5), xlabel=None, save=False, unit=None):
+        """Plot the Gaussian Process component(s) of the radial velocity model.
+
+        The deterministic model (Keplerians, trend, systemic velocity and linear
+        model) is subtracted from the data. If the GP is global (i.e., one GP
+        for all RV instruments), all instruments are plotted in one figure;
+        otherwise there is one figure per instrument.
+
+        The level of the GP is degenerate with the systemic velocity, so the GP of each
+        posterior sample is shifted by the difference between its systemic
+        velocity and the median one. The credible interval also includes the
+        predictive variance of the GP, i.e., it becomes larger in gaps in the data.
+
+        Parameters
+        ----------
+        instruments : list, str or None, optional
+            RV instruments to plot. If ``None``, all RV instruments with a GP are used.
+        nrandom : int, optional
+            Number of random models to draw when ``quantile_models`` is ``False``.
+        quantile_models : bool, optional
+            Plot the 68% credible interval (``True``, default) or random models.
+        figsize : tuple, optional
+            Figure size passed to matplotlib. Default ``(16/1.5, 9/1.5)``.
+        xlabel : str or None, optional
+            X-axis label. By default, it is time if the GP regressor is time,
+            otherwise ``'GP regressor'``.
+        save : bool, optional
+            If ``True``, each figure is saved to ``<input_folder>/gp_rv_<instrument>.png``
+            (or ``gp_rv.png`` for a global GP). Default ``False``.
+        unit : str or None, optional
+            Unit of the radial velocities for the axis labels, e.g., ``'m/s'``.
+
+        Returns
+        -------
+        fig_all, axs_all : lists
+            Figures and axes, one per instrument (only one for a global GP).
+        """
+        if instruments is None:
+            instruments = [ ins for ins in self._rv_instruments() if self._rv_gp_options(ins)[0] is not None ]
+            if len(instruments) == 0:
+                raise ValueError('GP fitting is not found for radial velocities.')
+        else:
+            instruments = self._rv_instruments(instruments)
+            for ins in instruments:
+                if self._rv_gp_options(ins)[0] is None:
+                    raise ValueError('GP fitting is not found for instrument ' + ins)
+
+        # A global GP is the same for all instruments, so one figure is enough
+        is_global = self._rv_gp_options(instruments[0])[1]
+        groups = [instruments] if is_global else [ [ins] for ins in instruments ]
+
+        fig_all, axs_all = [], []
+        for group in groups:
+            all_regressors = [ self._rv_gp_regressors(ins) for ins in group ]
+            multi_dimensional = np.ndim(all_regressors[0]) > 1
+            is_time = all([ self._rv_gp_is_time(ins) for ins in group ])
+
+            # -------------------------------------------
+            #                 GP models
+            # -------------------------------------------
+            if not multi_dimensional:
+                all_x = np.hstack(all_regressors)
+                pad = 0.02 * np.ptp(all_x)
+                x_model = np.linspace( np.min(all_x)-pad, np.max(all_x)+pad, 5000 )
+                gp_models, gp_std = self._rv_gp(group[0], x_model, ndraws=300, comps=self._rv_model(group[0]))
+            else:
+                ## Only the first regressor can be plotted, and the GP is only known at the data
+                all_x = np.hstack([ reg[:,0] for reg in all_regressors ])
+                x_model = all_x
+                gp_models = np.hstack([ self._rv_model(ins)['gp'] for ins in group ])
+                gp_std = np.hstack([ self._rv_model(ins)['gp_std'] for ins in group ])
+
+            ## Shifting the models according to systemic velocities (weighted with the number of points if there are many instruments)
+            mu_shift = np.average([ self._rv_model(ins)['mu'] - np.median(self._rv_model(ins)['mu']) for ins in group ], axis=0,\
+                                  weights=[ len(self.dataset.times_rv[ins]) for ins in group ])
+            gp_models = gp_models + mu_shift[:gp_models.shape[0], None]
+
+            med, up_68CI, lo_68CI = self._rv_quantiles(gp_models)
+            up_68CI = med + np.sqrt( (up_68CI-med)**2 + gp_std**2 )
+            lo_68CI = med - np.sqrt( (med-lo_68CI)**2 + gp_std**2 )
+
+            # -------------------------------------------
+            #                  Figure
+            # -------------------------------------------
+            tref, time_label = self._rv_time_reference(all_x) if is_time else (0., 'GP regressor')
+
+            fig, axs = plt.subplots(figsize=figsize)
+            for ins, reg in zip(group, all_regressors):
+                model = self._rv_model(ins)
+                gp_data = self.dataset.data_rv[ins] - np.median(model['deterministic'], axis=0)
+                axs.errorbar(( reg[:,0] if multi_dimensional else reg ) - tref, gp_data, yerr=model['errors'], label=ins, zorder=60, **self._rv_marker(ins))
+
+            if not multi_dimensional:
+                axs.plot(x_model-tref, med, color='navy', lw=1.5, zorder=50)
+                if quantile_models:
+                    axs.fill_between(x_model-tref, y1=lo_68CI, y2=up_68CI, color='orangered', alpha=0.4, lw=0., zorder=25)
+                else:
+                    for rand in range( min(nrandom, gp_models.shape[0]) ):
+                        axs.plot(x_model-tref, gp_models[rand,:], color='orangered', alpha=0.3, lw=0.8, zorder=25)
+                axs.set_xlim(x_model[0]-tref, x_model[-1]-tref)
+            else:
+                axs.errorbar(x_model-tref, med, yerr=[med-lo_68CI, up_68CI-med], fmt='_', color='navy', markersize=10, mew=2, ecolor='orangered', elinewidth=4, alpha=0.7, zorder=70)
+
+            axs.set_xlabel(time_label if xlabel is None else xlabel)
+            axs.set_ylabel(self._rv_label('GP component', unit))
+            if len(group) > 1:
+                axs.legend(loc='best')
+
+            if save:
+                fig.savefig(self.input_folder + ( '/gp_rv.png' if is_global else '/gp_rv_' + group[0] + '.png' ), dpi=250)
+
+            fig_all.append(fig)
+            axs_all.append(axs)
+
+        return fig_all, axs_all
     
 class ApPhoto(object):
     """Helper for aperture photometry on image time-series.
