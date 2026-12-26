@@ -186,7 +186,7 @@ ND Image Viewer
 Plots for ``juliet``-fitting
 ----------------------------
 
-Finally, using ``julietPlots`` class, we can plot light curve models, phase folded light curves, gp models, corner plots, and allan deviation proxy plots for ``juliet``-fitted models.
+Finally, using ``julietPlots`` class, we can plot light curve and radial velocity models, phase folded light curves and radial velocities, gp models, corner plots, and allan deviation proxy plots for ``juliet``-fitted models.
 
 .. code-block:: python
 
@@ -214,6 +214,16 @@ Finally, using ``julietPlots`` class, we can plot light curve models, phase fold
    plt.show()
 
    data.plot_corner(planet_only=False, save=True)
+
+   ## If the fit has non-linear models, they have to be provided again (juliet does not save them in its output folder)
+   data = julietPlots(input_folder=os.getcwd(), non_linear_functions=non_linear_functions, sampler='dynamic_dynesty')
+
+   ## Radial velocities: full model, phase-folded orbit of a planet, GP model, and an overview figure
+   figs, axs1, axs2 = data.full_model_rv(unit='m/s')
+   fig, ax1, ax2 = data.phase_folded_rv(planet='p1', unit='m/s')
+   figs, axs = data.plot_gp_rv(unit='m/s')
+   fig, axs = data.plot_rv(unit='m/s')
+   plt.show()
 
 Inverting Cowan & Agol (2008) phase curve model
 -----------------------------------------------

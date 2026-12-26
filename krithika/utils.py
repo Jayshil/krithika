@@ -11,8 +11,11 @@ from tqdm import tqdm
 import astropy.units as u
 from pathlib import Path
 import multiprocessing
-import corner
 import os
+from ._lazy import LazyImport
+
+# corner is slow to import and only needed for corner plots, so it is imported when it is first used
+corner = LazyImport('corner')
 
 def t14(per, ar, rprs, b, ecc=0, omega=90, transit=True):
     """
