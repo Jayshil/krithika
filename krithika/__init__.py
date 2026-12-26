@@ -7,6 +7,7 @@ from .version import version as __version__
 __all__ = [
     'krithika',
     'ndimageviewer',
+    'exoplanetviewer',
     'utils'
 ]
 
@@ -14,6 +15,7 @@ __all__ = [
 # (see __getattr__ below). In this way, e.g., ``from krithika import NDImageViewer`` doesn't import juliet.
 _classes = {
     'NDImageViewer': 'ndimageviewer',
+    'ExoplanetViewer': 'exoplanetviewer',
     'CHEOPSData': 'krithika',
     'julietPlots': 'krithika',
     'ApPhoto': 'krithika',
@@ -28,6 +30,7 @@ _classes = {
 if TYPE_CHECKING:
     from .krithika import *
     from .ndimageviewer import NDImageViewer
+    from .exoplanetviewer import ExoplanetViewer
     from .utils import *
 
 

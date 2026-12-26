@@ -13,6 +13,7 @@ A Python toolkit for exoplanet time‑series analysis across CHEOPS, JWST, TESS,
 - **TESS** and **Kepler/K2** data access and photometry
 - **Spectroscopic light‑curve analysis** with channel binning and parallel fitting
 - **Interactive ND image viewer** for 2D/3D/4D datasets
+- **Interactive exoplanet population viewer** with the NASA Exoplanet Archive data and JWST targets
 - **Noise analysis** (Allan‑deviation style) and power spectra
 - **PLD/PCA** utilities for systematics analysis
 - **Brightness temperature** estimation from eclipse depths
@@ -42,6 +43,7 @@ pip install krithika
 ### Optional dependencies
 - `photutils` (aperture photometry)
 - `dace_query` (CHEOPS archive access)
+- `pandas`, `requests`, and `PyQt5` or another Qt package (exoplanet population viewer)
 
 ---
 
@@ -163,6 +165,24 @@ data = np.random.rand(50, 128, 128)
 viewer = NDImageViewer(data=data, cmap="magma")
 viewer.show()
 ```
+
+### Exoplanet population viewer
+```python
+from krithika import ExoplanetViewer
+
+## Radius vs. orbital period of all known planets
+viewer = ExoplanetViewer()
+viewer.show()
+
+## Or, choose what is shown first (everything can be changed in the window)
+viewer = ExoplanetViewer(x="pl_bmasse", y="pl_rade", color="pl_eqt", size="sy_dist",
+                         filters=[("pl_rade", "between", (2, 4)), ("discoverymethod", "is", "Transit")], jwst=True)
+viewer.show()
+```
+
+The data is downloaded from the NASA Exoplanet Archive and TrExoLiSTS (JWST observations) when the viewer is used for the first time, and cached in `~/.krithika/exoplanets`. Use the "Update data" button to download the latest version. Note that many values in the archive table are not measured but calculated (e.g., from a mass-radius relationship): these are marked as "calculated" when hovering over a planet.
+
+Click on a planet to keep its information open, with links to its NASA Exoplanet Archive page and to the JWST programs. "Save table…" saves all properties of the filtered planets as a csv file.
 
 ### Plots for `juliet`-fitting
 
@@ -382,6 +402,13 @@ Spectroscopic light‑curve analysis and fitting.
 
 ### `NDImageViewer`
 Interactive viewer for 2D/3D/4D image cubes.
+
+- `show()` — display the viewer  
+
+---
+
+### `ExoplanetViewer`
+Interactive viewer for the population of all known exoplanets: any two parameters, color and size coding, filters, and JWST targets.
 
 - `show()` — display the viewer  
 
